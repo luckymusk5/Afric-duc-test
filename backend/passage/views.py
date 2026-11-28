@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import secrets
@@ -17,14 +18,19 @@ from rest_framework.decorators import action, api_view, authentication_classes, 
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle
-from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
-from .models import Student, Checkpoint, Badge, Scan, Anomaly, OutboxMessage, RevokedAccessToken, DeviceClock, Device, DeviceAssignment, RouteWindow, AuditLog
-from .serializers import StudentSerializer, StudentProvisionSerializer, AccountProvisionSerializer, AdminAccountSerializer, CheckpointSerializer, ScanSerializer, AnomalySerializer, MessageSerializer, BadgeSerializer, DeviceTimeSyncSerializer, PassageSyncEventSerializer, DeviceEnrollmentSerializer, SessionLoginSerializer, DeviceStateSerializer, BadgeStateSerializer, BoundedTokenObtainPairSerializer
+from .models import Student, ParentContact, Checkpoint, Badge, BadgePairing, Scan, Anomaly, OutboxMessage, RevokedAccessToken, DeviceClock, Device, DeviceAssignment, RouteWindow, AuditLog
+from .serializers import StudentSerializer, StudentProvisionSerializer, AccountProvisionSerializer, AdminAccountSerializer, ParentContactSerializer, CheckpointSerializer, ScanSerializer, AnomalySerializer, MessageSerializer, BadgeSerializer, DeviceTimeSyncSerializer, PassageSyncEventSerializer, DeviceEnrollmentSerializer, SessionLoginSerializer, DeviceStateSerializer, BadgeStateSerializer, BoundedTokenObtainPairSerializer, MFATokenRefreshSerializer
 from .permissions import IsAdmin, IsAgent, IsStaffRole
 from .services import summary_stats, summarize, close_windows, create_anomaly, sync_passage_events, _window_times
 from .badge_security import reissue_badge, record_device_clock
+from .auth_mfa import (
+    create_recovery_codes, decrypt_mfa_secret, encrypt_mfa_secret,
+    matching_totp_step, new_mfa_secret, provisioning_uri,
+    verify_and_consume_user_code,
+)
 
 
 class LoginThrottle(AnonRateThrottle):
@@ -37,6 +43,10 @@ class ThrottledLoginView(TokenObtainPairView):
     serializer_class = BoundedTokenObtainPairSerializer
 
 
+class MFATokenRefreshView(TokenRefreshView):
+    serializer_class = MFATokenRefreshSerializer
+
+
 class StudentViewSet(viewsets.ModelViewSet):
     serializer_class = StudentSerializer
 
@@ -47,7 +57,7 @@ class StudentViewSet(viewsets.ModelViewSet):
         if self.request.user.role == 'admin':
             return Student.objects.all().select_related('account').prefetch_related('parents')
         if self.request.user.role == 'parent':
-            return Student.objects.filter(parents=self.request.user)
+            return Student.objects.none()
         return Student.objects.none()
 
     def create(self, request, *args, **kwargs):
@@ -84,7 +94,7 @@ def _manage_accounts(request, role):
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
     account = User.objects.create_user(
-        username=data['username'], email=data['username'], password=data['password'],
+        username=data['username'], password=data['password'],
         first_name=data['first_name'], last_name=data['last_name'], role=role,
     )
     return Response(AdminAccountSerializer(account).data, status=status.HTTP_201_CREATED)
@@ -93,7 +103,13 @@ def _manage_accounts(request, role):
 @api_view(['GET', 'POST'])
 @permission_classes([IsAdmin])
 def parents(request):
-    return _manage_accounts(request, 'parent')
+    if request.method == 'GET':
+        contacts = ParentContact.objects.order_by('name', 'id')
+        return Response(ParentContactSerializer(contacts, many=True).data)
+    serializer = ParentContactSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    contact = serializer.save()
+    return Response(ParentContactSerializer(contact).data, status=status.HTTP_201_CREATED)
 
 
 @api_view(['GET', 'POST'])
@@ -106,16 +122,31 @@ def agents(request):
 @permission_classes([IsAdmin])
 def daily_attendance(request):
     raw_day = request.query_params.get('date', str(timezone.localdate()))
+    selected_school = request.query_params.get('school', '').strip()
     try:
         selected_day = date.fromisoformat(raw_day)
     except ValueError:
         return Response({'detail': 'Date invalide.'}, status=status.HTTP_400_BAD_REQUEST)
+    students_queryset = Student.objects.filter(active=True)
+    if selected_school:
+        if not Student.objects.filter(school=selected_school).exists():
+            return Response({'detail': 'Établissement invalide.'}, status=status.HTTP_404_NOT_FOUND)
+        students_queryset = students_queryset.filter(school=selected_school)
+    students = list(students_queryset.order_by('class_name', 'name'))
+    student_ids = [student.pk for student in students]
     start = timezone.make_aware(datetime.combine(selected_day, time.min), timezone.get_current_timezone())
     end = start + timedelta(days=1)
-    scans = Scan.objects.filter(
-        result=Scan.Result.ACCEPTED, estimated_time__gte=start, estimated_time__lt=end,
-        badge__student__active=True,
-    ).select_related('badge__student', 'checkpoint').order_by('estimated_time', 'pk')
+    scan_filters = {
+        'result': Scan.Result.ACCEPTED,
+        'estimated_time__gte': start,
+        'estimated_time__lt': end,
+        'badge__student_id__in': student_ids,
+    }
+    if selected_school:
+        scan_filters['checkpoint__school'] = selected_school
+    scans = Scan.objects.filter(**scan_filters).select_related(
+        'badge__student', 'checkpoint',
+    ).order_by('estimated_time', 'pk')
     states = {}
     for scan in scans:
         student = scan.badge.student
@@ -128,7 +159,7 @@ def daily_attendance(request):
         state['latest'] = scan
     classes = {}
     present_students = []
-    for student in Student.objects.filter(active=True).order_by('class_name', 'name'):
+    for student in students:
         entry = states.get(student.pk)
         group = classes.setdefault(student.class_name, {'class_name': student.class_name, 'total_students': 0, 'entered_today': 0, 'entered_morning': 0, 'currently_present': 0})
         group['total_students'] += 1
@@ -153,7 +184,8 @@ def daily_attendance(request):
     }
     recap = f"Aujourd’hui, {totals['entered_today']} élèves sont entrés, dont {totals['entered_morning']} avant midi. {totals['currently_present']} sont actuellement dans l’établissement."
     return Response({
-        'date': selected_day.isoformat(), 'generated_at': timezone.now().isoformat(),
+        'date': selected_day.isoformat(), 'school': selected_school or None,
+        'generated_at': timezone.now().isoformat(),
         'totals': totals, 'classes': list(classes.values()),
         'present_students': present_students, 'recap': recap,
     })
@@ -333,7 +365,7 @@ class ScanViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         qs = Scan.objects.select_related('badge', 'checkpoint', 'badge__student').order_by('-received_at')
         if self.request.user.role == 'parent':
-            return qs.filter(badge__student__parents=self.request.user)
+            return qs.none()
         if self.request.user.role in ('admin', 'agent'):
             return qs[:500]
         return qs.none()
@@ -346,7 +378,7 @@ class AnomalyViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         qs = Anomaly.objects.select_related('student').order_by('-occurred_at')
         if self.request.user.role == 'parent':
-            return qs.filter(student__parents=self.request.user)
+            return qs.none()
         return qs if self.request.user.role == 'admin' else qs.none()
 
 
@@ -359,6 +391,8 @@ class MessageViewSet(viewsets.ReadOnlyModelViewSet):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def me(request):
+    if request.user.role == 'parent':
+        return Response({'detail': 'Ce profil ne dispose pas d’un accès à l’application.'}, status=status.HTTP_403_FORBIDDEN)
     student_id = getattr(getattr(request.user, 'student_profile', None), 'id', None) if request.user.role == 'student' else None
     return Response({'id': request.user.id, 'name': request.user.get_full_name() or request.user.username, 'role': request.user.role, 'studentId': student_id})
 
@@ -387,8 +421,105 @@ def session_login(request):
     )
     if user is None or not user.is_active:
         return JsonResponse({'detail': 'Identifiant ou mot de passe invalide.'}, status=401)
-    django_login(request, user)
-    return JsonResponse({'authenticated': True})
+    if user.role == 'parent':
+        return JsonResponse({'detail': 'Identifiant ou mot de passe invalide.'}, status=401)
+    # Students and agents use their identifier and password only. MFA is an
+    # administrator control and is enforced by the API authentication layer too.
+    if user.role != 'admin':
+        django_logout(request)
+        django_login(request, user)
+        return JsonResponse({'authenticated': True})
+    if user.mfa_locked_until and user.mfa_locked_until > timezone.now():
+        return JsonResponse({'detail': 'Trop de codes invalides. Réessayez dans 10 minutes.'}, status=429)
+    # Do not leave a previous account's authenticated session active during this challenge.
+    django_logout(request)
+    pending = {
+        'user_id': user.pk,
+        'expires_at': int(timezone.now().timestamp()) + 300,
+        'setup': not user.mfa_enabled,
+        'backend': getattr(user, 'backend', ''),
+    }
+    response = {'mfa_required': True, 'setup_required': not user.mfa_enabled}
+    if not user.mfa_enabled:
+        secret = new_mfa_secret()
+        pending['setup_secret'] = secret
+        response.update({
+            'secret': secret,
+            'otpauth_url': provisioning_uri(user.username, secret),
+        })
+    request.session['mfa_pending'] = pending
+    return JsonResponse(response, status=200)
+
+
+@csrf_protect
+def session_mfa_verify(request):
+    if request.method != 'POST':
+        return JsonResponse({'detail': 'Méthode non autorisée.'}, status=405)
+    try:
+        body = json.loads(request.body)
+    except (TypeError, ValueError):
+        body = {}
+    code = body.get('code', '') if isinstance(body, dict) else ''
+    pending = request.session.get('mfa_pending')
+    now = timezone.now()
+    if not isinstance(pending, dict) or pending.get('expires_at', 0) < int(now.timestamp()):
+        request.session.pop('mfa_pending', None)
+        return JsonResponse({'detail': 'Étape MFA expirée. Recommencez la connexion.'}, status=401)
+    User = get_user_model()
+    user = User.objects.filter(pk=pending.get('user_id'), is_active=True).first()
+    if user is None or user.role != User.Role.ADMIN:
+        request.session.pop('mfa_pending', None)
+        return JsonResponse({'detail': 'Connexion expirée. Recommencez.'}, status=401)
+    auth_backend = pending.get('backend')
+    if auth_backend not in settings.AUTHENTICATION_BACKENDS:
+        # Challenges created before the backend was stored can safely finish
+        # with Django's standard backend; the password was already verified.
+        auth_backend = 'django.contrib.auth.backends.ModelBackend'
+    if auth_backend not in settings.AUTHENTICATION_BACKENDS:
+        request.session.pop('mfa_pending', None)
+        return JsonResponse({'detail': 'Connexion expirée. Recommencez.'}, status=401)
+    if user.mfa_locked_until and user.mfa_locked_until > now:
+        return JsonResponse({'detail': 'Trop de codes invalides. Réessayez dans 10 minutes.'}, status=429)
+
+    recovery_codes = None
+    if pending.get('setup'):
+        secret = pending.get('setup_secret', '')
+        step = matching_totp_step(secret, code) if isinstance(secret, str) else None
+        if step is None or user.mfa_enabled:
+            with transaction.atomic():
+                locked_user = User.objects.select_for_update().get(pk=user.pk)
+                locked_user.mfa_failed_attempts += 1
+                if locked_user.mfa_failed_attempts >= 5:
+                    from datetime import timedelta
+                    locked_user.mfa_failed_attempts = 0
+                    locked_user.mfa_locked_until = now + timedelta(minutes=10)
+                locked_user.save(update_fields=['mfa_failed_attempts', 'mfa_locked_until'])
+            return JsonResponse({'detail': 'Code invalide. Vérifiez l’heure du téléphone et réessayez.'}, status=401)
+        with transaction.atomic():
+            locked_user = User.objects.select_for_update().get(pk=user.pk)
+            if locked_user.mfa_enabled:
+                return JsonResponse({'detail': 'MFA déjà configuré. Recommencez la connexion.'}, status=409)
+            recovery_codes, recovery_hashes = create_recovery_codes()
+            locked_user.mfa_secret_ciphertext = encrypt_mfa_secret(secret)
+            locked_user.mfa_enabled = True
+            locked_user.mfa_last_step = step
+            locked_user.mfa_recovery_codes = recovery_hashes
+            locked_user.mfa_failed_attempts = 0
+            locked_user.mfa_locked_until = None
+            locked_user.save(update_fields=[
+                'mfa_secret_ciphertext', 'mfa_enabled', 'mfa_last_step',
+                'mfa_recovery_codes', 'mfa_failed_attempts', 'mfa_locked_until',
+            ])
+    elif not verify_and_consume_user_code(user.pk, code):
+        return JsonResponse({'detail': 'Code MFA invalide ou déjà utilisé.'}, status=401)
+
+    request.session.pop('mfa_pending', None)
+    django_login(request, user, backend=auth_backend)
+    request.session['mfa_verified_user_id'] = user.pk
+    result = {'authenticated': True}
+    if recovery_codes is not None:
+        result['recovery_codes'] = recovery_codes
+    return JsonResponse(result)
 
 
 @api_view(['POST'])
@@ -539,8 +670,126 @@ def my_badge_credential(request):
         'token': generated['token'],
         'counter': generated['counter'],
         'expires_at': generated['expires_at'],
-        'server_time': timezone.now().isoformat(),
+        'server_time': datetime.fromtimestamp(generated.get('server_time', unix_seconds), tz=dt_timezone.utc).isoformat(),
     })
+
+
+@api_view(['GET'])
+@permission_classes([IsAdmin])
+def admin_badge_qr(request, badge_id):
+    badge = Badge.objects.select_related('student__account').filter(
+        badge_id=badge_id, state=Badge.State.ACTIVE, student__active=True,
+    ).first()
+    if not badge or not badge.student.account_id:
+        return Response({'detail': 'Aucun badge actif pour cet élève.'}, status=status.HTTP_404_NOT_FOUND)
+    service_token = settings.STUDENT_QR_SERVICE_TOKEN
+    if len(service_token) < 32:
+        return Response({'detail': 'Le service QR élève n’est pas configuré.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE, headers={'Retry-After': '5'})
+    unix_seconds = timezone.now().timestamp()
+    payload = json.dumps({'user_id': badge.student.account_id, 'unix_seconds': unix_seconds}).encode('utf-8')
+    service_request = Request(
+        f"{settings.STUDENT_QR_SERVICE_URL.rstrip('/')}/v1/token", data=payload,
+        headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {service_token}'}, method='POST',
+    )
+    try:
+        with urlopen(service_request, timeout=2) as service_response:
+            generated = json.loads(service_response.read())
+        if (not isinstance(generated, dict) or generated.get('badge_id') != str(badge.badge_id)
+                or not isinstance(generated.get('token'), str) or not isinstance(generated.get('expires_at'), (int, float))):
+            raise ValueError('Invalid QR service response.')
+    except HTTPError as error:
+        if error.code == 404:
+            return Response({'detail': 'Aucun badge actif pour cet élève.'}, status=status.HTTP_404_NOT_FOUND)
+        return Response({'detail': 'Le service de génération QR est temporairement indisponible.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE, headers={'Retry-After': '2'})
+    except (URLError, TimeoutError, OSError, ValueError, TypeError):
+        return Response({'detail': 'Le service de génération QR est temporairement indisponible.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE, headers={'Retry-After': '2'})
+    return Response({'badge_id': generated['badge_id'], 'token': generated['token'], 'expires_at': generated['expires_at'], 'server_time': generated.get('server_time', unix_seconds)}, headers={'Cache-Control': 'no-store'})
+
+
+@api_view(['POST'])
+@permission_classes([IsAdmin])
+def create_mobile_pairing(request, badge_id):
+    badge = Badge.objects.select_related('student__account').filter(
+        badge_id=badge_id, state=Badge.State.ACTIVE, student__active=True,
+    ).first()
+    if not badge or not badge.student.account_id:
+        return Response({'detail': 'Aucun badge actif pour cet élève.'}, status=status.HTTP_404_NOT_FOUND)
+    pairing_token = secrets.token_urlsafe(32)
+    expires_at = timezone.now() + timedelta(minutes=3)
+    with transaction.atomic():
+        BadgePairing.objects.filter(badge=badge, consumed_at__isnull=True).update(consumed_at=timezone.now())
+        BadgePairing.objects.create(
+            badge=badge,
+            token_hash=hashlib.sha256(pairing_token.encode('ascii')).hexdigest(),
+            expires_at=expires_at,
+        )
+        AuditLog.objects.create(user=request.user, action=f'created_mobile_pairing:{badge.badge_id}')
+    return Response({
+        'pairing_qr': json.dumps({
+            'version': 1,
+            'api_url': request.build_absolute_uri('/api/').rstrip('/'),
+            'pairing_token': pairing_token,
+        }, separators=(',', ':')),
+        'expires_at': expires_at.timestamp(),
+    }, headers={'Cache-Control': 'no-store'})
+
+
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def pair_mobile_device(request):
+    pairing_token = request.data.get('pairing_token', '') if isinstance(request.data, dict) else ''
+    public_key = request.data.get('public_key_der', '') if isinstance(request.data, dict) else ''
+    if not isinstance(pairing_token, str) or len(pairing_token) > 100 or not isinstance(public_key, str) or len(public_key) > 2048:
+        return Response({'detail': 'Code d’appairage invalide ou expiré.'}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        public_key_der = base64.b64decode(public_key, validate=True)
+        if not 256 <= len(public_key_der) <= 1024:
+            raise ValueError('Invalid public key size.')
+    except (ValueError, TypeError):
+        return Response({'detail': 'Clé de téléphone invalide.'}, status=status.HTTP_400_BAD_REQUEST)
+    token_hash = hashlib.sha256(pairing_token.encode('ascii', errors='ignore')).hexdigest()
+    with transaction.atomic():
+        pairing = BadgePairing.objects.select_for_update().select_related('badge__student__account').filter(token_hash=token_hash).first()
+        now = timezone.now()
+        if (not pairing or pairing.consumed_at or pairing.expires_at <= now
+                or pairing.badge.state != Badge.State.ACTIVE or not pairing.badge.student.active
+                or not pairing.badge.student.account_id):
+            return Response({'detail': 'Code d’appairage invalide ou expiré.'}, status=status.HTTP_400_BAD_REQUEST)
+        pairing.consumed_at = now
+        pairing.save(update_fields=['consumed_at'])
+        AuditLog.objects.create(user=None, action=f'consumed_mobile_pairing:{pairing.badge.badge_id}')
+        service_token = settings.STUDENT_QR_SERVICE_TOKEN
+        if len(service_token) < 32:
+            return Response({'detail': 'Service QR indisponible.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        service_request = Request(
+            f"{settings.STUDENT_QR_SERVICE_URL.rstrip('/')}/v1/mobile-enrollment",
+            data=json.dumps({'user_id': pairing.badge.student.account_id, 'public_key_der': public_key}).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {service_token}'},
+            method='POST',
+        )
+        try:
+            with urlopen(service_request, timeout=3) as service_response:
+                enrollment = json.loads(service_response.read())
+            if (not isinstance(enrollment, dict) or enrollment.get('badge_id') != str(pairing.badge.badge_id)
+                    or not isinstance(enrollment.get('encrypted_secret'), str)
+                    or not isinstance(enrollment.get('student_name'), str)
+                    or not isinstance(enrollment.get('server_time'), (int, float))):
+                raise ValueError('Invalid enrollment response.')
+        except HTTPError as error:
+            if error.code == 404:
+                return Response({'detail': 'Badge élève indisponible.'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'detail': 'Service QR temporairement indisponible.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except (URLError, TimeoutError, OSError, ValueError, TypeError):
+            return Response({'detail': 'Service QR temporairement indisponible.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    return Response(enrollment, headers={'Cache-Control': 'no-store'})
+
+
+@api_view(['GET'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def mobile_time_sync(request):
+    return Response({'server_time': timezone.now().timestamp()}, headers={'Cache-Control': 'no-store'})
 
 
 @api_view(['POST'])

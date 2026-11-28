@@ -13,7 +13,7 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from .badge_security import (BadgeRejected, create_badge, decrypt_secret,
     rfc6238_code, rotating_token, validate_rotating_token)
 from .models import (Anomaly, Badge, BadgeUsage, Checkpoint, DeviceClock,
-    RouteWindow, Scan, Student)
+    ParentContact, RouteWindow, Scan, Student)
 from .services import accept_scan, summarize, summary_stats
 
 User = get_user_model()
@@ -31,9 +31,11 @@ class PassageTests(TestCase):
         self.parent = User.objects.create_user(username='parent', password='ParentPass123!', role='parent')
         self.other = User.objects.create_user(username='other', password='ParentPass123!', role='parent')
         self.student = Student.objects.create(name='Élève A', class_name='6e A', school='Test')
-        self.student.parents.add(self.parent)
+        self.parent_contact = ParentContact.objects.create(name='Parent Test')
+        self.student.parents.add(self.parent_contact)
         self.hidden = Student.objects.create(name='Élève B', class_name='6e A', school='Test')
-        self.hidden.parents.add(self.other)
+        self.other_contact = ParentContact.objects.create(name='Autre Parent')
+        self.hidden.parents.add(self.other_contact)
         self.cp = Checkpoint.objects.create(label='Entrée')
         self.badge, self.enrollment = create_badge(self.student)
         self.secret = decrypt_secret(self.badge.secret_ciphertext, self.badge.badge_id)
@@ -127,8 +129,163 @@ class PassageTests(TestCase):
         client = APIClient(); client.force_authenticate(self.parent)
         self.assertEqual(client.get(f'/api/students/{self.hidden.id}/').status_code, 404)
 
+    def test_admin_can_create_name_only_parent_contact_without_creating_an_account(self):
+        client = APIClient(); client.force_authenticate(self.admin)
+        parent_accounts_before = User.objects.filter(role=User.Role.PARENT).count()
+
+        response = client.post('/api/parents/', {'name': 'Mariam Djoumessi'}, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(set(response.data), {'id', 'name'})
+        self.assertEqual(response.data['name'], 'Mariam Djoumessi')
+        self.assertEqual(User.objects.filter(role=User.Role.PARENT).count(), parent_accounts_before)
+        client.force_authenticate(self.parent)
+        self.assertEqual(client.get('/api/parents/').status_code, 403)
+
+    def test_parent_profile_cannot_sign_in_to_the_application(self):
+        client = APIClient()
+
+        response = client.post('/api/auth/login/', {
+            'username': self.parent.username,
+            'password': 'ParentPass123!',
+        }, format='json')
+
+        self.assertEqual(response.status_code, 400)
+        session_response = client.post('/api/auth/session/', {
+            'username': self.parent.username,
+            'password': 'ParentPass123!',
+        }, format='json')
+        self.assertEqual(session_response.status_code, 401)
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.parent)}')
+        self.assertIn(client.get('/api/me/').status_code, (401, 403))
+
+    def test_students_and_agents_login_without_mfa(self):
+        student_user = User.objects.create_user(
+            username='student-login', password='StudentPass123!', role=User.Role.STUDENT,
+        )
+        self.student.account = student_user
+        self.student.save(update_fields=['account'])
+
+        for user, password, expected_role in (
+            (student_user, 'StudentPass123!', User.Role.STUDENT),
+            (self.agent, 'AgentPass123!', User.Role.AGENT),
+        ):
+            with self.subTest(role=expected_role):
+                client = APIClient()
+                response = client.post('/api/auth/session/', {
+                    'username': user.username,
+                    'password': password,
+                }, format='json')
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'authenticated': True})
+                self.assertEqual(client.get('/api/me/').data['role'], expected_role)
+                stale_mfa_response = client.post(
+                    '/api/auth/mfa/verify/', {'code': '123456'}, format='json',
+                )
+                self.assertEqual(stale_mfa_response.status_code, 401)
+
+    def test_admin_mfa_verification_completes_session(self):
+        from .auth_mfa import _code_at
+
+        client = APIClient()
+        challenge = client.post('/api/auth/session/', {
+            'username': self.admin.username,
+            'password': 'AdminPass123!',
+        }, format='json')
+
+        self.assertEqual(challenge.status_code, 200)
+        challenge_data = challenge.json()
+        self.assertTrue(challenge_data['mfa_required'])
+        self.assertTrue(challenge_data['setup_required'])
+        current_step = int(timezone.now().timestamp()) // 30
+        verification = client.post('/api/auth/mfa/verify/', {
+            'code': _code_at(challenge_data['secret'], current_step),
+        }, format='json')
+
+        self.assertEqual(verification.status_code, 200)
+        self.assertTrue(verification.json()['authenticated'])
+        self.assertEqual(len(verification.json()['recovery_codes']), 10)
+        self.assertEqual(client.get('/api/me/').data['role'], User.Role.ADMIN)
+
+    def test_jwt_requires_mfa_only_for_admins(self):
+        student_user = User.objects.create_user(
+            username='student-jwt', password='StudentPass123!', role=User.Role.STUDENT,
+        )
+        student_login = APIClient().post('/api/auth/login/', {
+            'username': student_user.username,
+            'password': 'StudentPass123!',
+        }, format='json')
+
+        self.assertEqual(student_login.status_code, 200)
+        access = AccessToken(student_login.data['access'])
+        self.assertIs(access.get('mfa_verified'), False)
+
+        admin_login = APIClient().post('/api/auth/login/', {
+            'username': self.admin.username,
+            'password': 'AdminPass123!',
+        }, format='json')
+        self.assertEqual(admin_login.status_code, 400)
+        self.assertNotIn('access', admin_login.data)
+
+        legacy_admin_refresh = RefreshToken.for_user(self.admin)
+        refresh_response = APIClient().post('/api/auth/refresh/', {
+            'refresh': str(legacy_admin_refresh),
+        }, format='json')
+        self.assertEqual(refresh_response.status_code, 400)
+
+    def test_device_token_header_is_allowed_by_cors_preflight(self):
+        client = APIClient()
+
+        response = client.options(
+            '/api/devices/time-sync/',
+            HTTP_ORIGIN='https://localhost:5173',
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS='content-type,x-csrftoken,x-device-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        allowed_headers = response['Access-Control-Allow-Headers'].lower()
+        self.assertIn('x-device-token', allowed_headers)
+
+    def test_agent_account_uses_a_plain_identifier_without_email_field(self):
+        client = APIClient(); client.force_authenticate(self.admin)
+        response = client.post('/api/agents/', {
+            'username': 'agent-portail-2',
+            'password': 'StrongAgentPassword2026!',
+            'first_name': 'Agent',
+            'last_name': 'Portail',
+        }, format='json')
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['username'], 'agent-portail-2')
+        self.assertNotIn('email', {field.name for field in User._meta.get_fields()})
+        invalid_response = client.post('/api/agents/', {
+            'username': 'agent@example.test',
+            'password': 'StrongAgentPassword2026!',
+            'first_name': 'Agent',
+            'last_name': 'Courriel',
+        }, format='json')
+        self.assertEqual(invalid_response.status_code, 400)
+
+    def test_adding_student_accepts_only_parent_name_and_links_contact(self):
+        client = APIClient(); client.force_authenticate(self.admin)
+
+        response = client.post('/api/students/', {
+            'name': 'Enfant Nouveau',
+            'class_name': '5e B',
+            'school': 'École Test',
+            'password': 'StrongLearnerPass2026!',
+            'new_parent': {'name': 'Mariam Djoumessi'},
+        }, format='json')
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student = Student.objects.get(pk=response.data['id'])
+        self.assertEqual(list(student.parents.values_list('name', flat=True)), ['Mariam Djoumessi'])
+        self.assertFalse(User.objects.filter(username='Mariam Djoumessi').exists())
+
     def test_logout_revokes_current_access_token(self):
-        access = AccessToken.for_user(self.parent); refresh = RefreshToken.for_user(self.parent)
+        access = AccessToken.for_user(self.agent); refresh = RefreshToken.for_user(self.agent)
         client = APIClient(); client.credentials(HTTP_AUTHORIZATION=f'Bearer {access}')
         self.assertEqual(client.get('/api/me/').status_code, 200)
         self.assertEqual(client.post('/api/auth/logout/', {'refresh': str(refresh)}, format='json').status_code, 204)

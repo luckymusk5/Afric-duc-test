@@ -12,17 +12,41 @@ import {
 } from './db';
 import { estimatedServerTime, restoreClock, saveClockCheckpoint, updateServerTime } from './clock';
 import { queueAndSend, startSynchronization, synchronizePending } from './sync';
-import { activateWaitingWorker, registerServiceWorker } from './register-sw';
+import { activateWaitingWorker, registerServiceWorker, unregisterServiceWorker } from './register-sw';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
+const API = import.meta.env.VITE_API_URL || `${window.location.protocol}//${window.location.hostname}:8000/api`;
 const QR_STEP_SECONDS = 15;
+
+function apiErrorMessage(data) {
+  if (typeof data?.detail === 'string') return data.detail;
+  if (typeof data === 'string') return data;
+  if (Array.isArray(data)) return data.map(apiErrorMessage).filter(Boolean).join(' · ');
+  if (data && typeof data === 'object') {
+    const labels = { non_field_errors: '', name: 'Nom', class_name: 'Classe', school: 'Établissement', password: 'Mot de passe', parent_id: 'Parent', new_parent: 'Parent' };
+    return Object.entries(data).flatMap(([key, value]) => {
+      const message = apiErrorMessage(value);
+      if (!message) return [];
+      const label = labels[key] ?? key;
+      return [label ? `${label} : ${message}` : message];
+    }).join(' · ');
+  }
+  return '';
+}
+
+async function readResponsePayload(response) {
+  const body = await response.text();
+  if (!body) return {};
+  try { return JSON.parse(body); }
+  catch { return { detail: body.slice(0, 300) }; }
+}
 
 async function refreshCsrfToken() {
   const response = await fetch(`${API}/auth/csrf/`, { credentials: 'include' });
-  if (!response.ok) throw new Error('Impossible de sécuriser la session.');
-  const { csrfToken } = await response.json();
+  const result = await readResponsePayload(response);
+  if (!response.ok) throw new Error(apiErrorMessage(result) || 'Impossible de sécuriser la session.');
+  const { csrfToken } = result;
   if (!csrfToken) throw new Error('Le serveur n’a pas fourni de jeton CSRF.');
-  localStorage.setItem('schoolLogsCsrf', csrfToken);
+  sessionStorage.setItem('schoolLogsCsrf', csrfToken);
   return csrfToken;
 }
 
@@ -35,10 +59,25 @@ export default function App() {
 }
 
 function AppShell() {
-  const [token, setToken] = useState(localStorage.getItem('access') || '');
-  const [user, setUser] = useState(() => { try { return JSON.parse(localStorage.getItem('schoolLogsUser')); } catch { return null; } });
+  const scannerMode = /^\/scanner\/?$/.test(window.location.pathname);
+  const studentMode = /^\/eleve\/?$/.test(window.location.pathname);
+  const [token, setToken] = useState(() => {
+    // Discard legacy browser-stored bearer tokens. Authentication now uses the HttpOnly session cookie.
+    localStorage.removeItem('access');
+    localStorage.removeItem('refresh');
+    localStorage.removeItem('schoolLogsUser');
+    localStorage.removeItem('schoolLogsCsrf');
+    return sessionStorage.getItem('schoolLogsAuthenticated') === '1' ? 'session' : '';
+  });
+  const [mfaChallenge, setMfaChallenge] = useState(null);
+  const [mfaRecoveryCodes, setMfaRecoveryCodes] = useState(null);
+  const [user, setUser] = useState(() => { try { return JSON.parse(sessionStorage.getItem('schoolLogsUser')); } catch { return null; } });
+  const [verifiedRole, setVerifiedRole] = useState(() => (
+    !navigator.onLine && user?.role === 'agent' ? 'agent' : ''
+  ));
   const [queue, setQueue] = useState(0);
-  const [message, setMessage] = useState(''); const [students, setStudents] = useState([]); const [badges, setBadges] = useState([]); const [parents, setParents] = useState([]); const [agents, setAgents] = useState([]);
+  const [message, setMessage] = useState(''); const [students, setStudents] = useState([]); const [badges, setBadges] = useState([]); const [parents, setParents] = useState([]);
+  const [adminNotice, setAdminNotice] = useState('');
   const [checkpoints, setCheckpoints] = useState(() => readLocalList('scanCheckpoints')); const [checkpoint, setCheckpoint] = useState(() => { const first = readLocalList('scanCheckpoints')[0]; return first ? String(first.id) : ''; }); const [summary, setSummary] = useState(null);
   const [deviceConfiguration, setDeviceConfiguration] = useState(null);
   const [nonTreatedAnomalies, setNonTreatedAnomalies] = useState(0);
@@ -49,34 +88,40 @@ function AppShell() {
   const [updateReady, setUpdateReady] = useState(false);
   const [studentBadge, setStudentBadge] = useState(null); const [studentQr, setStudentQr] = useState(''); const [qrNow, setQrNow] = useState(performance.now());
 
+  useEffect(() => {
+    if (!adminNotice) return undefined;
+    const timer = setTimeout(() => setAdminNotice(''), 6000);
+    return () => clearTimeout(timer);
+  }, [adminNotice]);
+
   const call = useCallback(async (path, options = {}) => {
-    let access = token;
     const method = (options.method || 'GET').toUpperCase();
     const csrfToken = ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)
       ? await refreshCsrfToken()
       : '';
-    const send = value => fetch(API + path, {
+    const response = await fetch(API + path, {
       ...options,
       credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        ...(value ? { Authorization: `Bearer ${value}` } : {}),
         ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {}),
         ...(options.headers || {}),
       },
     });
-    let response = await send(access);
-    if (response.status === 401 && access && !path.includes('/auth/')) {
-      const refresh = localStorage.getItem('refresh');
-      if (refresh) { const renewed = await fetch(API + '/auth/refresh/', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh }) }); if (renewed.ok) { const auth = await renewed.json(); access = auth.access; localStorage.setItem('access', auth.access); if (auth.refresh) localStorage.setItem('refresh', auth.refresh); setToken(auth.access); response = await send(access); } }
-    }
     const data = response.status === 204 ? {} : await response.json();
-    if (!response.ok) { const error = Error(data.detail || 'Une erreur est survenue'); error.status = response.status; throw error; }
+    if (!response.ok) { const error = Error(apiErrorMessage(data) || 'Une erreur est survenue'); error.status = response.status; throw error; }
     return data;
-  }, [token]);
+  }, []);
 
   useEffect(() => {
     let active = true;
+    if (!scannerMode && verifiedRole !== 'agent') {
+      setServiceWorkerRegistration(null);
+      setUpdateReady(false);
+      unregisterServiceWorker().catch(() => {});
+      return () => { active = false; };
+    }
+
     registerServiceWorker(notice => {
       if (!active) return;
       if (notice.includes('mise à jour')) {
@@ -84,18 +129,25 @@ function AppShell() {
       } else {
         setMessage(notice);
       }
-    }).then(registration => {
-      if (!active || !registration) return;
+    }, API, { autoActivate: scannerMode || verifiedRole === 'agent' }).then(registration => {
+      if (!registration) return;
+      if (!active) {
+        registration.unregister();
+        return;
+      }
       setServiceWorkerRegistration(registration);
       setUpdateReady(Boolean(registration.waiting));
     });
-    return () => { active = false; };
-  }, []);
+    return () => {
+      active = false;
+      if (!scannerMode && verifiedRole === 'agent') unregisterServiceWorker().catch(() => {});
+    };
+  }, [verifiedRole, scannerMode]);
 
   useEffect(() => {
     const handleOtherTabLogout = event => {
-      if (event.key !== 'access' || event.newValue !== null) return;
-      setToken(''); setUser(null); setStudentBadge(null); setStudentQr('');
+      if (event.key !== 'schoolLogsLogout') return;
+      setToken(''); setUser(null); setVerifiedRole(''); setStudentBadge(null); setStudentQr('');
     };
     window.addEventListener('storage', handleOtherTabLogout);
     return () => window.removeEventListener('storage', handleOtherTabLogout);
@@ -120,13 +172,19 @@ function AppShell() {
     let active = true;
     call('/me/').then(profile => {
       if (!active) return;
-      localStorage.setItem('schoolLogsUser', JSON.stringify(profile)); setUser(profile);
+      sessionStorage.setItem('schoolLogsUser', JSON.stringify(profile)); setUser(profile); setVerifiedRole(profile.role);
     }).catch(err => {
       if (!active) return;
-      if (err.status === 401 && navigator.onLine) { logout(); return; }
+      if ([401, 403].includes(err.status) && navigator.onLine) {
+        sessionStorage.removeItem('schoolLogsAuthenticated'); sessionStorage.removeItem('schoolLogsUser'); sessionStorage.removeItem('schoolLogsCsrf');
+        localStorage.removeItem('access'); localStorage.removeItem('refresh');
+        setToken(''); setUser(null); setVerifiedRole(''); setStudentBadge(null); setStudentQr('');
+        setMessage('Session expirée ou compte remplacé. Reconnectez-vous avec vos identifiants actuels.');
+        return;
+      }
       try {
-        const cached = JSON.parse(localStorage.getItem('schoolLogsUser'));
-        if (cached) setUser(cached);
+        const cached = JSON.parse(sessionStorage.getItem('schoolLogsUser'));
+        if (cached) { setUser(cached); setVerifiedRole(cached.role); }
         else setMessage(err.message);
       } catch {
         setMessage('Le profil local est illisible. Reconnectez-vous pour le recharger.');
@@ -193,7 +251,6 @@ function AppShell() {
       call('/students/').then(setStudents).catch(error => setMessage(error.message));
       call('/badges/').then(setBadges).catch(error => setMessage(error.message));
       call('/parents/').then(setParents).catch(error => setMessage(error.message));
-      call('/agents/').then(setAgents).catch(error => setMessage(error.message));
     }
   }, [user?.role, token, call]);
   useEffect(() => {
@@ -209,7 +266,6 @@ function AppShell() {
   async function logout() {
     let serverLogoutConfirmed = true;
     try {
-      const refresh = localStorage.getItem('refresh');
       const csrfToken = await refreshCsrfToken();
       const response = await fetch(API + '/auth/logout/', {
         method: 'POST',
@@ -218,7 +274,7 @@ function AppShell() {
           'Content-Type': 'application/json',
           'X-CSRFToken': csrfToken,
         },
-        body: JSON.stringify({ access: token, refresh }),
+        body: JSON.stringify({}),
       });
       serverLogoutConfirmed = response.ok;
     } catch {
@@ -226,10 +282,15 @@ function AppShell() {
     } finally {
       localStorage.removeItem('access');
       localStorage.removeItem('refresh');
-      localStorage.removeItem('schoolLogsUser');
-      localStorage.removeItem('schoolLogsCsrf');
+      sessionStorage.removeItem('schoolLogsAuthenticated');
+      sessionStorage.removeItem('schoolLogsUser');
+      sessionStorage.removeItem('schoolLogsCsrf');
+      localStorage.setItem('schoolLogsLogout', String(Date.now()));
       setToken('');
+      setMfaChallenge(null);
+      setMfaRecoveryCodes(null);
       setUser(null);
+      setVerifiedRole('');
       setStudentBadge(null);
       setStudentQr('');
       if (!serverLogoutConfirmed) setMessage('Déconnexion locale effectuée, mais le serveur n’a pas confirmé la révocation des jetons. Reconnectez-vous en ligne pour la confirmer.');
@@ -241,10 +302,6 @@ function AppShell() {
     const form = new FormData(e.currentTarget);
     try {
       const credentials = { username: form.get('identifier'), password: form.get('password') };
-      const auth = await call('/auth/login/', {
-        method: 'POST',
-        body: JSON.stringify(credentials),
-      });
       const csrfToken = await refreshCsrfToken();
       const sessionResponse = await fetch(`${API}/auth/session/`, {
         method: 'POST',
@@ -252,12 +309,44 @@ function AppShell() {
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
         body: JSON.stringify(credentials),
       });
-      if (!sessionResponse.ok) throw new Error('Connexion refusée.');
-      // django_login rotates the CSRF secret; discard the pre-login token.
-      await refreshCsrfToken();
-      localStorage.setItem('access', auth.access);
-      localStorage.setItem('refresh', auth.refresh);
-      setToken(auth.access);
+      const result = await readResponsePayload(sessionResponse);
+      if (!sessionResponse.ok) throw new Error(apiErrorMessage(result) || 'Connexion refusée.');
+      setMessage('');
+      setMfaRecoveryCodes(null);
+      if (result.authenticated === true) await finishMfaLogin();
+      else if (result.mfa_required === true) setMfaChallenge(result);
+      else throw new Error('Réponse de connexion invalide.');
+    } catch (err) {
+      setMessage(err.message);
+    }
+  }
+
+  async function finishMfaLogin() {
+    // django_login rotates the CSRF secret; discard the pre-login token.
+    await refreshCsrfToken();
+    localStorage.removeItem('access');
+    localStorage.removeItem('refresh');
+    sessionStorage.setItem('schoolLogsAuthenticated', '1');
+    setMfaChallenge(null);
+    setMfaRecoveryCodes(null);
+    setToken('session');
+  }
+
+  async function verifyMfa(e) {
+    e.preventDefault();
+    try {
+      const form = new FormData(e.currentTarget);
+      const csrfToken = await refreshCsrfToken();
+      const response = await fetch(`${API}/auth/mfa/verify/`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+        body: JSON.stringify({ code: form.get('code') }),
+      });
+      const result = await readResponsePayload(response);
+      if (!response.ok) throw new Error(apiErrorMessage(result) || 'Vérification MFA refusée.');
+      setMessage('');
+      if (result.recovery_codes?.length) setMfaRecoveryCodes(result.recovery_codes);
+      else await finishMfaLogin();
     } catch (err) {
       setMessage(err.message);
     }
@@ -308,7 +397,7 @@ function AppShell() {
   }, [deviceConfiguration, clockReady, refreshQueueCount]);
 
   useEffect(() => {
-    if (user?.role !== 'agent') return undefined;
+    if (!scannerMode && user?.role !== 'agent') return undefined;
     let active = true;
     let configuration;
     const updateNetwork = () => setNetworkOnline(navigator.onLine);
@@ -343,15 +432,15 @@ function AppShell() {
       window.removeEventListener('online', reconnect);
       window.removeEventListener('offline', updateNetwork);
     };
-  }, [user?.role, refreshQueueCount]);
+  }, [user?.role, scannerMode, refreshQueueCount]);
 
   useEffect(() => {
-    if (user?.role !== 'agent') return undefined;
+    if (!scannerMode && user?.role !== 'agent') return undefined;
     return startSynchronization({
       onQueueCount: refreshQueueCount,
       onAuthenticationRequired: notice => setAgentNotice(notice),
     });
-  }, [user?.role, refreshQueueCount]);
+  }, [user?.role, scannerMode, refreshQueueCount]);
 
   async function enrollCurrentDevice() {
     try {
@@ -387,14 +476,34 @@ function AppShell() {
   async function changeBadgeState(badge, state) { try { const updated = await call(`/badges/${badge.badge_id}/state/`, { method: 'PATCH', body: JSON.stringify({ state }) }); setBadges(old => old.map(item => item.badge_id === badge.badge_id ? updated : item)); } catch (err) { setMessage(err.message); } }
   async function loadSummary() { try { setSummary(await call('/analytics/school/')); } catch (err) { setMessage(err.message); } }
 
-  if (!token) return <main className="login"><section className="card"><div className="brand">AE <span>AFRIC’ÉDUC</span></div><p className="eyebrow">SCHOOLLOGS · PASSAGE</p><h1>Suivi des passages</h1><p>Connectez-vous à votre espace sécurisé.</p><form onSubmit={login}><label>Identifiant<input name="identifier" type="text" autoComplete="username" required placeholder="Ex. 20260001"/></label><label>Mot de passe<input name="password" type="password" autoComplete="current-password" required/></label><button>Se connecter <b>→</b></button></form>{message && <p className="message">{message}</p>}<small>Prototype local · Afric’Éduc</small><p><a href="/eleve">Connexion élève</a></p></section></main>;
-  if (user?.role === 'agent') {
+  if (!scannerMode && !token) return <main className="login"><section className="card">
+    <div className="brand">AE <span>AFRIC’ÉDUC</span></div><p className="eyebrow">SCHOOLLOGS · PASSAGE</p>
+    {mfaRecoveryCodes ? <>
+      <h1>Codes de secours</h1><p>Enregistrez ces codes maintenant. Chacun ne peut servir qu’une seule fois et ils ne seront plus affichés.</p>
+      <ul className="mfa-recovery-list">{mfaRecoveryCodes.map(code => <li key={code}><code>{code}</code></li>)}</ul>
+      <button type="button" onClick={() => finishMfaLogin().catch(err => setMessage(err.message))}>J’ai enregistré mes codes</button>
+    </> : mfaChallenge ? <>
+      <h1>{mfaChallenge.setup_required ? 'Configurer la double vérification' : 'Vérification MFA'}</h1>
+      {mfaChallenge.setup_required ? <>
+        <p>Scannez ce QR avec une application d’authentification, puis saisissez le code à 6 chiffres affiché. Sans caméra, saisissez la clé manuellement.</p>
+        <div className="mfa-qr"><QrSvg value={mfaChallenge.otpauth_url} size={210}/></div>
+        <p className="mfa-secret"><small>Clé de configuration</small><br/><code>{mfaChallenge.secret}</code></p>
+      </> : <p>Ouvrez votre application d’authentification et saisissez le code à 6 chiffres. Vous pouvez aussi utiliser un code de secours.</p>}
+      <form onSubmit={verifyMfa}><label>Code d’authentification<input name="code" type="text" autoComplete="one-time-code" inputMode="text" maxLength={32} autoFocus required/></label><button>Vérifier et se connecter <b>→</b></button></form>
+      <button type="button" className="quiet" onClick={() => { setMfaChallenge(null); setMessage(''); }}>Annuler</button>
+    </> : <>
+      <h1>{studentMode ? 'Espace élève' : 'Suivi des passages'}</h1><p>{studentMode ? 'Connectez-vous pour afficher votre badge QR personnel.' : 'Connectez-vous à votre espace sécurisé.'}</p>
+      <form onSubmit={login}><label>Identifiant<input name="identifier" type="text" autoComplete="username" required placeholder="Ex. 20260001"/></label><label>Mot de passe<input name="password" type="password" autoComplete="current-password" required/></label><button>Continuer <b>→</b></button></form>
+    </>}
+    {message && <p className="message" role="alert">{message}</p>}<small>Prototype local · Afric’Éduc</small><p><a href={studentMode ? "/" : "/eleve"}>{studentMode ? 'Connexion administration' : 'Connexion élève'}</a></p>
+  </section></main>;
+  if (scannerMode || user?.role === 'agent') {
     return (
       <main className="scan-screen">
         <header>
           <div className="brand">AFRIC’ÉDUC <span>{deviceConfiguration?.checkpoint || 'Portail'}</span></div>
           {updateReady && <button className="secondary" onClick={updateApplication}>Mettre à jour</button>}
-          <button className="quiet" onClick={logout}>Déconnexion</button>
+          {!scannerMode && <button className="quiet" onClick={logout}>Déconnexion</button>}
         </header>
         <section className="card panel scan-panel">
           <h1>Scanner un badge</h1>
@@ -403,6 +512,7 @@ function AppShell() {
             <span>En attente : <strong>{queue}</strong></span>
             <strong>{deviceConfiguration && clockReady ? 'Prêt hors ligne' : 'Configuration requise'}</strong>
           </div>
+          {message && <p className="notice" role="status">{message}</p>}
           {agentNotice && <p className="notice" role="status">{agentNotice}</p>}
           {!deviceConfiguration && <p className="notice">Ce portail doit être enrôlé par un responsable.</p>}
           {deviceConfiguration && !clockReady && <p className="notice">Synchronisez l’horloge avant le premier scan.</p>}
@@ -413,11 +523,18 @@ function AppShell() {
       </main>
     );
   }
+  if (studentMode && user?.role !== 'student') {
+    return <main className="login"><section className="card">
+      <div className="brand">AE <span>AFRIC’ÉDUC</span></div><p className="eyebrow">ESPACE ÉLÈVE</p>
+      <h1>{user ? 'Compte non élève' : 'Vérification du compte'}</h1>
+      <p>{user ? 'Cette session appartient à un autre rôle. Déconnectez-vous pour saisir les identifiants de l’élève.' : 'Vérification de votre session en cours…'}</p>
+      {user && <button type="button" onClick={logout}>Changer de compte</button>}
+    </section></main>;
+  }
   return <main><header><div className="brand">AE <span>AFRIC’ÉDUC</span></div><div className="account"><span>{user?.name} · {user?.role}</span>{updateReady && <button className="secondary" onClick={updateApplication}>Mettre à jour</button>}<button className="quiet" onClick={logout}>Déconnexion</button></div></header>
     <section className="hero"><div><p className="eyebrow">SCHOOLLOGS · AUJOURD’HUI</p><h1>Bonjour, {user?.name?.split(' ')[0]}</h1><p>Les passages restent disponibles même quand le réseau ralentit.</p></div><div className="date">{new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())}</div></section>{message && <div className="notice">{message}</div>}{user?.role === 'admin' && <div className="notice">Anomalies non traitées : <strong>{nonTreatedAnomalies}</strong></div>}
-    {user?.role === 'admin' && <><section className="grid"><article className="card panel"><p className="eyebrow">ANALYSES</p><h2>Présences et retards</h2><button onClick={loadSummary}>Générer la synthèse</button></article><article className="card panel"><p className="eyebrow">SYNCHRONISATION</p><h2>File locale du portail</h2><div className="big-number">{queue}</div><p>Événements en attente sur cet appareil.</p></article></section>{summary && <AdminAnalytics call={call} initial={summary}/>}<AdminWorkspace call={call} students={students} setStudents={setStudents} badges={badges} setBadges={setBadges} parents={parents} setParents={setParents} agents={agents} setAgents={setAgents} setMessage={setMessage} issueBadge={issueBadge} changeBadgeState={changeBadgeState}/></>}
+    {user?.role === 'admin' && <>{adminNotice && <div className="admin-toast" role="status" aria-live="polite"><span>🔔 {adminNotice}</span><button type="button" className="quiet" aria-label="Fermer la notification" onClick={() => setAdminNotice('')}>×</button></div>}<section className="grid"><article className="card panel"><p className="eyebrow">ANALYSES</p><h2>Présences et retards</h2><button onClick={loadSummary}>Générer la synthèse</button></article><article className="card panel"><p className="eyebrow">SYNCHRONISATION</p><h2>File locale du portail</h2><div className="big-number">{queue}</div><p>Événements en attente sur cet appareil.</p></article></section>{summary && <AdminAnalytics call={call} initial={summary}/>}<AdminWorkspace call={call} students={students} setStudents={setStudents} badges={badges} setBadges={setBadges} parents={parents} setParents={setParents} checkpoints={checkpoints} setCheckpoints={setCheckpoints} setAdminNotice={setAdminNotice} issueBadge={issueBadge} changeBadgeState={changeBadgeState}/></>}
     {user?.role === 'student' && <section className="card panel badge-card"><p className="eyebrow">VOTRE PASS PERSONNEL</p><h2>Bonjour {user.name}</h2>{studentBadge ? <>{studentQr ? <QrSvg value={studentQr} size={280}/> : <p>Génération du QR…</p>}<p>Présentez ce QR à l’agent au point de contrôle. Votre code personnel se renouvelle automatiquement.</p><small>Prochain renouvellement dans {Math.ceil((QR_STEP_SECONDS - (estimatedServerTime().getTime() / 1000 % QR_STEP_SECONDS)) % QR_STEP_SECONDS)} secondes</small></> : <p>Chargement du QR élève…</p>}</section>}
-    {user?.role === 'parent' && <section className="card panel"><p className="eyebrow">ESPACE FAMILLE</p><h2>Vos enfants</h2><ParentView call={call}/></section>}
     <footer>AFRIC’ÉDUC <span>•</span> Passages sécurisés, même sans réseau.</footer></main>;
 }
 
@@ -494,17 +611,80 @@ function StudentTimeline({ events }) {
   return <div className="student-timeline"><svg viewBox="0 0 720 190" role="img" aria-label="Chronologie des entrées et sorties de l’élève"><line x1="55" x2="675" y1="83" y2="83" stroke="#cbd8ce" strokeWidth="3"/><text x="10" y="57" fontSize="12" fill="#278553">Entrée</text><text x="10" y="132" fontSize="12" fill="#c86d32">Sortie</text>{[6, 9, 12, 15, 18].map(hour => <g key={hour}><line x1={55 + (hour - 6) / 12 * 620} x2={55 + (hour - 6) / 12 * 620} y1="72" y2="96" stroke="#b9c7bd"/><text x={55 + (hour - 6) / 12 * 620 - 9} y="115" fontSize="10" fill="#72847a">{hour}h</text></g>)}{events.map((event, index) => { const entry = event.direction === 'entry'; const x = xFor(event.time); const y = entry ? 58 : 108; return <g key={`${event.time}-${index}`}><line x1={x} x2={x} y1="83" y2={y} stroke={entry ? '#278553' : '#e98a48'} strokeWidth="2"/><circle cx={x} cy={y} r="6" fill={entry ? '#278553' : '#e98a48'}><title>{entry ? 'Entrée' : 'Sortie'} · {new Date(event.time).toLocaleTimeString('fr-FR')}</title></circle></g>; })}</svg>{events.length ? <ol className="timeline-events">{events.map((event, index) => <li key={`${event.time}-${index}`}><strong>{event.direction === 'entry' ? 'Entrée' : 'Sortie'}</strong><time>{new Date(event.time).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}</time><span>{event.checkpoint || 'Point de contrôle'}</span></li>)}</ol> : <p>Aucun passage enregistré pour cet élève à cette date.</p>}</div>;
 }
 
-function AdminWorkspace({ call, students, setStudents, badges, setBadges, parents, setParents, agents, setAgents, setMessage, issueBadge, changeBadgeState }) {
+function AdminWorkspace({ call, students, setStudents, badges, setBadges, parents, setParents, checkpoints, setCheckpoints, setAdminNotice, issueBadge, changeBadgeState }) {
   const [attendance, setAttendance] = useState(null);
   const [localError, setLocalError] = useState('');
+  const [studentFormError, setStudentFormError] = useState('');
   const [parentChoice, setParentChoice] = useState('');
+  const [studentNameSearch, setStudentNameSearch] = useState('');
+  const [studentClassFilter, setStudentClassFilter] = useState('');
+  const [studentSchoolFilter, setStudentSchoolFilter] = useState('');
   const [attendanceDate, setAttendanceDate] = useState(() => new Date().toLocaleDateString('en-CA'));
+  const [attendanceSchool, setAttendanceSchool] = useState('');
   const [busy, setBusy] = useState(false);
+  const [badgeQr, setBadgeQr] = useState(null);
+  const [badgeQrError, setBadgeQrError] = useState('');
+  const [badgeQrNow, setBadgeQrNow] = useState(Date.now());
+  const [mobilePairing, setMobilePairing] = useState(null);
+  const schools = [...new Set(students.map(student => student.school).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
+  const classes = [...new Set(students
+    .filter(student => !studentSchoolFilter || student.school === studentSchoolFilter)
+    .map(student => student.class_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
+  const filteredStudents = students.filter(student => (
+    student.name.toLocaleLowerCase('fr').includes(studentNameSearch.trim().toLocaleLowerCase('fr'))
+    && (!studentClassFilter || student.class_name === studentClassFilter)
+    && (!studentSchoolFilter || student.school === studentSchoolFilter)
+  ));
+  const uniqueParents = [...new Map(parents.map(parent => [parent.name.trim().toLocaleLowerCase('fr'), parent])).values()];
+
+  useEffect(() => {
+    if (!badgeQr) return undefined;
+    let active = true;
+    let timer;
+    const refresh = async () => {
+      try {
+        const qr = await call(`/badges/${badgeQr.badgeId}/qr/`);
+        if (active) { setBadgeQr(current => current?.badgeId === badgeQr.badgeId ? { ...current, ...qr } : current); setBadgeQrError(''); }
+      } catch (error) { if (active) setBadgeQrError(error.message); }
+      if (active) timer = setTimeout(refresh, 1000);
+    };
+    refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [badgeQr?.badgeId, call]);
+  useEffect(() => {
+    if (!badgeQr && !mobilePairing) return undefined;
+    const timer = setInterval(() => setBadgeQrNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [badgeQr?.badgeId, mobilePairing?.badgeId]);
+
+  async function startMobilePairing(badge, name) {
+    try {
+      const pairing = await call(`/badges/${badge.badge_id}/mobile-pairing/`, { method: 'POST', body: '{}' });
+      setBadgeQr(null);
+      setMobilePairing({ badgeId: badge.badge_id, name, ...pairing });
+    } catch (error) { setLocalError(error.message); }
+  }
+
+  useEffect(() => {
+    if (!schools.includes(attendanceSchool)) setAttendanceSchool(schools[0] || '');
+  }, [students, attendanceSchool]);
 
   const refreshAttendance = useCallback(async () => {
-    try { setAttendance(await call(`/attendance/daily/?date=${encodeURIComponent(attendanceDate)}`)); setLocalError(''); }
-    catch (error) { setLocalError(error.message); }
-  }, [call, attendanceDate]);
+    if (!attendanceSchool) {
+      setAttendance(null);
+      setLocalError('');
+      return;
+    }
+    try {
+      setAttendance(await call(`/attendance/daily/?date=${encodeURIComponent(attendanceDate)}&school=${encodeURIComponent(attendanceSchool)}`));
+      setLocalError('');
+    } catch (error) {
+      const message = error instanceof TypeError && error.message === 'Failed to fetch'
+        ? 'Impossible de joindre le serveur. Vérifiez que l’API est démarrée et rechargez la page.'
+        : error.message;
+      setLocalError(message);
+    }
+  }, [call, attendanceDate, attendanceSchool]);
   useEffect(() => {
     refreshAttendance();
     const timer = setInterval(refreshAttendance, 30000);
@@ -513,29 +693,63 @@ function AdminWorkspace({ call, students, setStudents, badges, setBadges, parent
 
   async function provisionStudent(event) {
     event.preventDefault(); const form = event.currentTarget; const data = new FormData(form);
+    setStudentFormError('');
     const payload = {
       name: data.get('name'), class_name: data.get('class_name'), school: data.get('school'),
-      password: data.get('password'),
     };
-    if (parentChoice === '__new__') payload.new_parent = {
-      username: data.get('parent_username'), password: data.get('parent_password'),
-      first_name: data.get('parent_first_name'), last_name: data.get('parent_last_name'),
-    };
+    if (parentChoice === '__new__') payload.new_parent = { name: data.get('parent_name') };
     else payload.parent_id = Number(parentChoice);
     try {
       setBusy(true); const created = await call('/students/', { method: 'POST', body: JSON.stringify(payload) });
       const [nextStudents, nextParents, nextBadges] = await Promise.all([call('/students/'), call('/parents/'), call('/badges/')]);
       setStudents(nextStudents); setParents(nextParents); setBadges(nextBadges); form.reset(); setParentChoice('');
-      setMessage(`Élève créé, lié à un parent. Identifiant : ${created.login_identifier}.`); refreshAttendance();
+      const parentSummary = parentChoice === '__new__' ? ` · parent ${data.get('parent_name')} créé et lié` : ' · parent lié';
+      setAdminNotice(`Élève ${created.name} ajouté · identifiant ${created.login_identifier}${parentSummary}.`); refreshAttendance();
+    } catch (error) {
+      const message = /mot de passe.*trop courant/i.test(error.message)
+        ? 'Le mot de passe est trop courant. Choisissez un mot de passe personnel et difficile à deviner.'
+        : error.message;
+      setStudentFormError(message || 'Impossible de créer cet élève. Vérifiez les informations saisies.');
+    }
+    finally { setBusy(false); }
+  }
+
+  async function linkParentToStudent(event, student) {
+    event.preventDefault(); const data = new FormData(event.currentTarget);
+    const parentId = Number(data.get('parent_id'));
+    const parentIds = [...new Set([...(student.parents || []).map(parent => parent.id), parentId])];
+    try {
+      setBusy(true);
+      await call(`/students/${student.id}/`, { method: 'PATCH', body: JSON.stringify({ parent_ids: parentIds }) });
+      setStudents(await call('/students/'));
+      setAdminNotice(`Parent rattaché à ${student.name}.`);
     } catch (error) { setLocalError(error.message); }
     finally { setBusy(false); }
   }
 
-  async function provisionAgent(event) {
+  async function createCheckpoint(event) {
     event.preventDefault(); const form = event.currentTarget; const data = new FormData(form);
     try {
-      setBusy(true); await call('/agents/', { method: 'POST', body: JSON.stringify({ username: data.get('username'), password: data.get('password'), first_name: data.get('first_name'), last_name: data.get('last_name') }) });
-      setAgents(await call('/agents/')); form.reset(); setMessage('Compte agent créé.');
+      setBusy(true);
+      await call('/checkpoints/', { method: 'POST', body: JSON.stringify({ school: data.get('school'), label: data.get('label'), kind: data.get('kind') }) });
+      const updated = await call('/checkpoints/');
+      setCheckpoints(updated);
+      localStorage.setItem('scanCheckpoints', JSON.stringify(updated));
+      form.reset();
+      setAdminNotice('Le point de contrôle a été enregistré pour cet établissement.');
+    } catch (error) { setLocalError(error.message); }
+    finally { setBusy(false); }
+  }
+
+  async function updateCheckpointSchool(event, point) {
+    event.preventDefault(); const data = new FormData(event.currentTarget);
+    try {
+      setBusy(true);
+      await call(`/checkpoints/${point.id}/`, { method: 'PATCH', body: JSON.stringify({ school: data.get('school') }) });
+      const updated = await call('/checkpoints/');
+      setCheckpoints(updated);
+      localStorage.setItem('scanCheckpoints', JSON.stringify(updated));
+      setAdminNotice(`Point « ${point.label} » associé à l’établissement sélectionné.`);
     } catch (error) { setLocalError(error.message); }
     finally { setBusy(false); }
   }
@@ -546,58 +760,46 @@ function AdminWorkspace({ call, students, setStudents, badges, setBadges, parent
     if (!student.parents?.length) payload.parent_ids = data.getAll('parent_ids').map(Number);
     try {
       await call(`/students/${student.id}/`, { method: 'PATCH', body: JSON.stringify(payload) });
-      const nextStudents = await call('/students/'); setStudents(nextStudents); const created = nextStudents.find(item => item.id === student.id); setMessage(`Compte créé pour ${student.name}. Identifiant : ${created?.login_identifier || 'attribué'}.`); form.reset();
+      const nextStudents = await call('/students/'); setStudents(nextStudents); const created = nextStudents.find(item => item.id === student.id); setAdminNotice(`Compte élève ${student.name} créé · identifiant ${created?.login_identifier || 'attribué'}.`); form.reset();
     } catch (error) { setLocalError(error.message); }
   }
 
   return <>
     <section className="card panel attendance-panel">
-      <div className="section-heading"><div><p className="eyebrow">PRÉSENCES</p><h2>Situation de l’établissement</h2></div><label>Date<input type="date" value={attendanceDate} onChange={event => setAttendanceDate(event.target.value)}/></label></div>
+      <div className="section-heading"><div><p className="eyebrow">PRÉSENCES</p><h2>{attendanceSchool ? `Situation de ${attendanceSchool}` : 'Situation de l’établissement'}</h2></div><div className="analytics-controls"><label>Établissement<select value={attendanceSchool} onChange={event => { setAttendance(null); setAttendanceSchool(event.target.value); }}><option value="">Choisir un établissement</option>{schools.map(school => <option key={school} value={school}>{school}</option>)}</select></label><label>Date<input type="date" value={attendanceDate} onChange={event => setAttendanceDate(event.target.value)}/></label></div></div>
       {localError && <p className="message" role="alert">{localError}</p>}
-      {attendance ? <>
-        <p className="attendance-recap" role="status">{attendance.recap}</p>
+      {!schools.length ? <p>Aucun établissement n’est enregistré dans la base.</p> : attendance ? <>
         <div className="attendance-totals">{[['Entrés aujourd’hui', attendance.totals.entered_today], ['Entrés avant midi', attendance.totals.entered_morning], ['Présents actuellement', attendance.totals.currently_present]].map(([label, value]) => <article className="attendance-total" key={label}><small>{label}</small><strong>{value}</strong></article>)}</div>
         <h3>Répartition par classe</h3><div className="attendance-table-wrap"><table className="attendance-table"><thead><tr><th>Classe</th><th>Effectif</th><th>Entrés</th><th>Avant midi</th><th>Encore présents</th></tr></thead><tbody>{attendance.classes.map(group => <tr key={group.class_name}><td>{group.class_name}</td><td>{group.total_students}</td><td>{group.entered_today}</td><td>{group.entered_morning}</td><td>{group.currently_present}</td></tr>)}</tbody></table></div>
         <h3>Élèves actuellement dans l’établissement</h3>{attendance.present_students.length ? <div className="attendance-table-wrap"><table className="attendance-table"><thead><tr><th>Élève</th><th>Classe</th><th>Entrée</th><th>Dernier point de contrôle</th></tr></thead><tbody>{attendance.present_students.map(item => <tr key={item.id}><td>{item.name}</td><td>{item.class_name}</td><td>{new Date(item.entered_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}</td><td>{item.checkpoint || '—'}</td></tr>)}</tbody></table></div> : <p>Aucun élève actuellement signalé présent.</p>}
         <small>Récapitulatif actualisé automatiquement · dernière mise à jour {new Date(attendance.generated_at).toLocaleTimeString('fr-FR')}</small>
-      </> : <p>Chargement des présences…</p>}
+      </> : <p>{attendanceSchool ? 'Chargement des présences…' : 'Sélectionnez un établissement pour afficher ses statistiques.'}</p>}
     </section>
 
     <section className="grid admin-provision-grid">
-      <article className="card panel"><p className="eyebrow">INSCRIPTIONS</p><h2>Ajouter un élève</h2><form className="admin-form" onSubmit={provisionStudent}>
-        <label>Nom complet<input name="name" required maxLength="120"/></label><label>Classe<input name="class_name" required maxLength="80"/></label><label>Établissement<input name="school" required maxLength="120"/></label><p className="notice">L’identifiant de l’élève sera généré automatiquement au format AAAA0001.</p><label>Mot de passe élève<input name="password" type="password" minLength="8" required/></label>
-        <label>Parent obligatoire<select value={parentChoice} onChange={event => setParentChoice(event.target.value)} required><option value="">Choisir ou créer un parent</option>{parents.map(parent => <option key={parent.id} value={parent.id}>{parent.name} · {parent.username}</option>)}<option value="__new__">Créer un nouveau parent</option></select></label>
-        {parentChoice === '__new__' && <><label>Prénom du parent<input name="parent_first_name" required/></label><label>Nom du parent<input name="parent_last_name" required/></label><label>Email du parent<input name="parent_username" type="email" required/></label><label>Mot de passe du parent<input name="parent_password" type="password" minLength="8" required/></label></>}
-        <button disabled={busy || !parentChoice}>Créer l’élève</button>
+      <article className="card panel"><p className="eyebrow">INSCRIPTIONS</p><h2>Ajouter un élève</h2><form className="admin-form" onSubmit={provisionStudent} onChange={() => studentFormError && setStudentFormError('')}>
+        <label>Nom complet<input name="name" required maxLength="120"/></label><label>Classe<input name="class_name" required maxLength="80"/></label><label>Établissement<input name="school" required maxLength="120"/></label>
+        <label>Parent<select name="parent_choice" value={parentChoice} onChange={event => setParentChoice(event.target.value)} required><option value="">Choisir un parent</option>{parents.map(parent => <option key={parent.id} value={parent.id}>{parent.name}</option>)}<option value="__new__">Créer une fiche parent</option></select></label>
+        {parentChoice === '__new__' && <label>Nom complet du parent<input name="parent_name" required maxLength="160"/></label>}
+        {studentFormError && <p className="message" role="alert">{studentFormError}</p>}<button disabled={busy || !parentChoice}>Créer l’élève</button>
       </form></article>
-      <article className="card panel"><p className="eyebrow">ÉQUIPE</p><h2>Ajouter un agent</h2><form className="admin-form" onSubmit={provisionAgent}><label>Prénom<input name="first_name" required/></label><label>Nom<input name="last_name" required/></label><label>Identifiant email<input name="username" type="email" required/></label><label>Mot de passe<input name="password" type="password" minLength="8" required/></label><button disabled={busy}>Créer l’agent</button></form><h3>Agents actifs ({agents.length})</h3>{agents.map(agent => <p className="notice" key={agent.id}>{agent.name} · {agent.username}</p>)}</article>
+      <article className="card panel"><p className="eyebrow">ÉQUIPE</p><h2>Enregistrer un point de contrôle</h2><form className="admin-form" onSubmit={createCheckpoint}><label>Établissement<select name="school" required defaultValue=""><option value="">Choisir un établissement</option>{schools.map(school => <option key={school} value={school}>{school}</option>)}</select></label><label>Libellé<input name="label" required maxLength="100" placeholder="Ex. Portail entrée"/></label><label>Type<select name="kind" defaultValue="gate"><option value="gate">Portail</option><option value="bus">Autobus</option></select></label><button disabled={busy || !schools.length}>Enregistrer le point</button></form><h3>Points enregistrés ({checkpoints.length})</h3>{checkpoints.map(point => <div className="student-row" key={point.id}><span>{point.label} · {point.kind === 'bus' ? 'Autobus' : 'Portail'}</span><form className="student-account-form" onSubmit={event => updateCheckpointSchool(event, point)}><select name="school" defaultValue={point.school || ''} required aria-label={`Établissement du point ${point.label}`}><option value="">Choisir l’établissement</option>{schools.map(school => <option key={school} value={school}>{school}</option>)}</select><button className="secondary" disabled={busy || !schools.length}>{point.school ? 'Modifier' : 'Associer'}</button></form></div>)}</article>
     </section>
 
-    <section className="card panel"><p className="eyebrow">ÉLÈVES ET BADGES</p><h2>Comptes élèves</h2><p>Le QR personnel est accessible uniquement depuis le compte de l’élève. L’administration peut gérer l’état du badge sans afficher son QR.</p>{students.map(student => <div className="student-row student-management" key={student.id}><div><strong>{student.name}</strong><small> · {student.class_name} · Parent(s) : {student.parents?.map(parent => parent.name).join(', ') || 'À rattacher'}</small>{student.login_identifier && <small className="account-ready">Identifiant élève : {student.login_identifier}</small>}{!student.has_account && <form className="student-account-form" onSubmit={event => createStudentAccount(event, student)}><input name="password" type="password" minLength="8" required placeholder="Mot de passe élève (8 caractères min.)"/>{!student.parents?.length && <select name="parent_ids" required multiple aria-label="Parents obligatoires">{parents.map(parent => <option key={parent.id} value={parent.id}>{parent.name} · {parent.username}</option>)}</select>}<button className="secondary">Créer le compte</button></form>}{student.has_account && <small className="account-ready">Compte élève prêt</small>}</div><button className="secondary" onClick={() => issueBadge(student)}>Émettre / remplacer le badge</button></div>)}<h3>État des badges</h3>{badges.map(badge => <div className="student-row" key={badge.badge_id}><span>{students.find(student => student.id === badge.student_id)?.name || 'Élève'} · {badge.state}</span><div>{['suspended', 'lost', 'revoked'].map(state => <button key={state} className="secondary" disabled={badge.state === 'revoked' || badge.state === state} onClick={() => changeBadgeState(badge, state)}>{state === 'suspended' ? 'Suspendre' : state === 'lost' ? 'Signaler perdu' : 'Révoquer'}</button>)}</div></div>)}</section>
-  </>;
-}
-
-function ParentView({ call }) {
-  const [items, setItems] = useState([]);
-  const [scans, setScans] = useState([]);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    Promise.all([call('/anomalies/'), call('/scans/')])
-      .then(([anomalies, recentScans]) => {
-        setItems(anomalies);
-        setScans(recentScans);
-      })
-      .catch(requestError => setError(requestError.message));
-  }, [call]);
-  return <>
-    {error && <p className="message" role="alert">{error}</p>}
-    <h3>Passages récents</h3>
-    {scans.length
-      ? scans.slice(0, 10).map(scan => <p key={scan.id} className="notice">{scan.checkpoint} · {new Date(scan.estimated_time || scan.received_at).toLocaleString('fr-FR')}{scan.clock_suspect ? ' · heure à vérifier' : ''}</p>)
-      : <p>Aucun passage à afficher.</p>}
-    <h3>Anomalies</h3>
-    {items.length
-      ? items.map(item => <p key={item.id} className="notice">{item.student.name} · {item.details || item.kind}</p>)
-      : <p>Aucune anomalie à afficher.</p>}
+    <section className="card panel">
+      <p className="eyebrow">ÉLÈVES ET BADGES</p>
+      <h2>Comptes élèves</h2>
+      <p>L’administration peut afficher temporairement le QR actif de l’élève. Le code expire et se renouvelle toutes les 15 secondes.</p>
+      <div className="analytics-controls student-search-controls">
+        <label>Rechercher par nom<input type="search" value={studentNameSearch} onChange={event => setStudentNameSearch(event.target.value)} placeholder="Nom de l’élève"/></label>
+        <label>Classe<select value={studentClassFilter} onChange={event => setStudentClassFilter(event.target.value)}><option value="">Toutes les classes</option>{classes.map(className => <option key={className} value={className}>{className}</option>)}</select></label>
+        <label>Établissement<select value={studentSchoolFilter} onChange={event => { setStudentSchoolFilter(event.target.value); setStudentClassFilter(''); }}><option value="">Tous les établissements</option>{schools.map(school => <option key={school} value={school}>{school}</option>)}</select></label>
+      </div>
+      {filteredStudents.length ? filteredStudents.map(student => <div className="student-row student-management" key={student.id}><div><strong>{student.name}</strong><small> · {student.class_name} · Parent(s) : {[...new Map((student.parents || []).map(parent => [parent.name.trim().toLocaleLowerCase('fr'), parent.name])).values()].join(', ') || 'À rattacher'}</small>{student.login_identifier && <small className="account-ready">Identifiant élève : {student.login_identifier}</small>}{uniqueParents.some(parent => !student.parents?.some(item => item.id === parent.id)) && <form className="student-account-form" onSubmit={event => linkParentToStudent(event, student)}><select name="parent_id" required aria-label={`Rattacher un parent à ${student.name}`}><option value="">Choisir un parent à rattacher</option>{uniqueParents.filter(parent => !student.parents?.some(item => item.id === parent.id)).map(parent => <option key={parent.id} value={parent.id}>{parent.name}</option>)}</select><button className="secondary" disabled={busy}>Rattacher le parent</button></form>}{!student.has_account && <form className="student-account-form" onSubmit={event => createStudentAccount(event, student)}><input name="password" type="password" minLength="8" required placeholder="Mot de passe élève (8 caractères min.)"/>{!student.parents?.length && <select name="parent_ids" required multiple aria-label="Parents obligatoires">{uniqueParents.map(parent => <option key={parent.id} value={parent.id}>{parent.name}</option>)}</select>}<button className="secondary">Créer le compte</button></form>}{student.has_account && <small className="account-ready">Compte élève prêt</small>}</div><button className="secondary" onClick={() => issueBadge(student)}>Émettre / remplacer le badge</button></div>) : <p>Aucun élève ne correspond à ces critères.</p>}
+      <h3>État des badges</h3>
+      {badges.filter(badge => badge.state !== 'revoked').map(badge => { const studentName = students.find(student => student.id === badge.student_id)?.name || 'Élève'; return <div className="student-row" key={badge.badge_id}><span>{studentName} · {badge.state}</span><div>{badge.state === 'active' && <><button className="secondary" onClick={() => { setBadgeQr({ badgeId: badge.badge_id, name: studentName }); setBadgeQrError(''); }}>Afficher QR</button><button className="secondary" onClick={() => startMobilePairing(badge, studentName)}>Appairer mobile</button></>}{['suspended', 'lost'].map(state => <button key={state} className="secondary" disabled={badge.state === state} onClick={() => changeBadgeState(badge, state)}>{state === 'suspended' ? 'Suspendre' : 'Signaler perdu'}</button>)}</div></div>; })}
+      {badgeQr && <div className="qr-overlay" role="presentation" onClick={event => { if (event.target === event.currentTarget) setBadgeQr(null); }}><section className="card panel badge-card qr-dialog" role="dialog" aria-modal="true" aria-labelledby="admin-qr-title"><button className="quiet qr-close" onClick={() => setBadgeQr(null)} aria-label="Fermer le QR">×</button><p className="eyebrow">BADGE ÉLÈVE</p><h2 id="admin-qr-title">{badgeQr.name}</h2>{badgeQr.token ? <QrSvg value={badgeQr.token} size={280}/> : <p>Chargement du QR…</p>}{badgeQrError && <p className="message" role="alert">{badgeQrError}</p>}<small>{badgeQr.expires_at ? `Renouvellement dans ${Math.max(0, Math.ceil(badgeQr.expires_at - badgeQrNow / 1000))} s` : 'Code temporaire · durée 15 s'}</small><button className="secondary" onClick={() => setBadgeQr(null)}>Fermer</button></section></div>}
+      {mobilePairing && <div className="qr-overlay" role="presentation" onClick={event => { if (event.target === event.currentTarget) setMobilePairing(null); }}><section className="card panel badge-card qr-dialog" role="dialog" aria-modal="true" aria-labelledby="pairing-title"><button className="quiet qr-close" onClick={() => setMobilePairing(null)} aria-label="Fermer l’appairage">×</button><p className="eyebrow">APPAIRAGE ANDROID · USAGE UNIQUE</p><h2 id="pairing-title">{mobilePairing.name}</h2>{badgeQrNow / 1000 < mobilePairing.expires_at ? <QrSvg value={mobilePairing.pairing_qr} size={280}/> : <p className="message" role="alert">Ce QR d’appairage a expiré. Fermez et recommencez.</p>}<p>Ouvrez l’application Afric’Éduc sur le téléphone et scannez ce QR avant son expiration.</p><small>Expire dans {Math.max(0, Math.ceil(mobilePairing.expires_at - badgeQrNow / 1000))} s · Le QR ne peut être utilisé qu’une fois.</small><button className="secondary" onClick={() => setMobilePairing(null)}>Fermer</button></section></div>}
+    </section>
   </>;
 }

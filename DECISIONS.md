@@ -1,5 +1,13 @@
 # Décisions techniques — Passage hors ligne
 
+## Identifiants et authentification
+
+Chaque table utilise un identifiant unique comme clé primaire. Les enregistrements sont ainsi distingués par leur identifiant plutôt que par leur nom : plusieurs parents ou eleves  peuvent avoir le même noms sans être confondus.
+
+L’accès à l’administration est protégé par une authentification multifacteur (MFA), afin de ne pas dépendre uniquement d’un mot de passe pour un compte donnant accès au projet. L’administrateur associe Google Authenticator en scannant une fois le QR de configuration, puis saisit le code temporaire à six chiffres généré par l’application pour valider l’authentification.
+
+Le badge fonctionne sur un principe distinct : il présente un QR code tournant dont le code est renouvelé toutes les 15 secondes.
+
 ## File locale avant envoi
 
 Chaque scan est écrit dans IndexedDB et la transaction est terminée avant toute requête réseau. Un envoi direct sans file pourrait perdre un passage si l’onglet ou le réseau tombe juste après la lecture.

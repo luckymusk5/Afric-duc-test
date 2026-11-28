@@ -5,10 +5,13 @@ import json
 import math
 import os
 import psycopg
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 
 PORT = int(os.getenv('QR_SERVICE_PORT', '8081'))
@@ -73,7 +76,7 @@ def active_badge_for_user(user_id):
         return None
     if len(secret) != 32:
         return None
-    return badge_id, secret
+    return badge_id, secret, row[4]
 
 
 def generate_token(badge_id, secret, unix_seconds):
@@ -102,6 +105,7 @@ def generate_token(badge_id, secret, unix_seconds):
         'token': f'{badge_id}.{counter}.{signature}',
         'counter': counter,
         'expires_at': (counter + 1) * STEP_SECONDS,
+        'server_time': float(unix_seconds),
     }
 
 
@@ -124,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {'detail': 'Not found.'})
 
     def do_POST(self):
-        if self.path != '/v1/token':
+        if self.path not in ('/v1/token', '/v1/mobile-enrollment'):
             self._send_json(404, {'detail': 'Not found.'})
             return
 
@@ -144,6 +148,33 @@ class Handler(BaseHTTPRequestHandler):
             badge = active_badge_for_user(payload.get('user_id'))
             if badge is None:
                 self._send_json(404, {'detail': 'No active student badge.'})
+                return
+            if self.path == '/v1/mobile-enrollment':
+                encoded_key = payload.get('public_key_der')
+                if not isinstance(encoded_key, str) or len(encoded_key) > 2048:
+                    raise ValueError('Invalid public key.')
+                try:
+                    public_key = serialization.load_der_public_key(
+                        base64.b64decode(encoded_key, validate=True),
+                    )
+                except (ValueError, TypeError) as error:
+                    raise ValueError('Invalid public key.') from error
+                if not isinstance(public_key, rsa.RSAPublicKey) or public_key.key_size < 2048:
+                    raise ValueError('Invalid public key.')
+                encrypted_secret = public_key.encrypt(
+                    badge[1],
+                    padding.OAEP(
+                        mgf=padding.MGF1(algorithm=hashes.SHA1()),
+                        algorithm=hashes.SHA256(),
+                        label=b'afric-educ.mobile-seed.v1',
+                    ),
+                )
+                self._send_json(200, {
+                    'badge_id': badge[0],
+                    'student_name': badge[2],
+                    'encrypted_secret': base64.urlsafe_b64encode(encrypted_secret).rstrip(b'=').decode('ascii'),
+                    'server_time': time.time(),
+                })
                 return
             result = generate_token(
                 badge[0],

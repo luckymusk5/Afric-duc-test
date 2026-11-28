@@ -20,6 +20,7 @@ from .models import (
     Device,
     DeviceAssignment,
     OutboxMessage,
+    ParentContact,
     PresenceJournal,
     RouteWindow,
     Scan,
@@ -54,6 +55,7 @@ class PassageSyncPriorityTests(TestCase):
         self.parent = User.objects.create_user(
             username="sync-parent", password="ParentPass123!", role="parent"
         )
+        self.parent_contact = ParentContact.objects.create(name="Parent de test")
         self.checkpoint = self._checkpoint("Portail entrée")
         self.untrusted_checkpoint = self._checkpoint("Point envoyé par le navigateur")
         self.device_secret = "test-device-secret-never-used-in-production"
@@ -228,7 +230,7 @@ class PassageSyncPriorityTests(TestCase):
     def test_missing_passage_is_idempotent_and_late_scan_marks_it_caught_up(self):
         day = timezone.localdate() - timedelta(days=1)
         student = Student.objects.create(name="Rattrapage", class_name="6e", school="Test")
-        student.parents.add(self.parent)
+        student.parents.add(self.parent_contact)
         window = RouteWindow.objects.create(
             student=student,
             checkpoint=self.checkpoint,

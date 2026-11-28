@@ -1,10 +1,47 @@
 import uuid
+from django.contrib.auth.base_user import BaseUserManager
 from django.contrib.auth.models import AbstractUser
 from django.db import models
 from django.utils import timezone
 
 
+class IdentifierUserManager(BaseUserManager):
+    use_in_migrations = True
+
+    def _create_user(self, username, password, **extra_fields):
+        if not username:
+            raise ValueError('Un identifiant est obligatoire.')
+        user = self.model(username=self.model.normalize_username(username), **extra_fields)
+        user.set_password(password)
+        user.save(using=self._db)
+        return user
+
+    def create_user(self, username, password=None, **extra_fields):
+        extra_fields.setdefault('is_staff', False)
+        extra_fields.setdefault('is_superuser', False)
+        return self._create_user(username, password, **extra_fields)
+
+    def create_superuser(self, username, password=None, **extra_fields):
+        extra_fields.setdefault('is_staff', True)
+        extra_fields.setdefault('is_superuser', True)
+        if extra_fields.get('is_staff') is not True or extra_fields.get('is_superuser') is not True:
+            raise ValueError('Un superutilisateur doit avoir is_staff et is_superuser activés.')
+        return self._create_user(username, password, **extra_fields)
+
+
 class User(AbstractUser):
+    email = None
+    objects = IdentifierUserManager()
+    USERNAME_FIELD = 'username'
+    REQUIRED_FIELDS = []
+
+    mfa_secret_ciphertext = models.TextField(blank=True, default='')
+    mfa_enabled = models.BooleanField(default=False)
+    mfa_last_step = models.BigIntegerField(null=True, blank=True)
+    mfa_recovery_codes = models.JSONField(default=list, blank=True)
+    mfa_failed_attempts = models.PositiveSmallIntegerField(default=0)
+    mfa_locked_until = models.DateTimeField(null=True, blank=True)
+
     class Role(models.TextChoices):
         ADMIN = 'admin', 'Responsable'
         AGENT = 'agent', 'Agent'
@@ -20,18 +57,30 @@ class Student(models.Model):
     school = models.CharField(max_length=120)
     active = models.BooleanField(default=True)
     account = models.OneToOneField('User', null=True, blank=True, on_delete=models.SET_NULL, related_name='student_profile', limit_choices_to={'role': 'student'})
-    parents = models.ManyToManyField(User, related_name='children', limit_choices_to={'role': 'parent'})
+    parents = models.ManyToManyField(
+        'ParentContact', related_name='children', db_table='parents_eleves',
+    )
 
     def __str__(self):
         return self.name
 
 
 class Checkpoint(models.Model):
+    school = models.CharField(max_length=120, blank=True, default='')
     label = models.CharField(max_length=100)
     kind = models.CharField(max_length=30, default='gate')
 
     def __str__(self):
         return self.label
+
+
+class ParentContact(models.Model):
+    """Fiche de contact familiale, sans compte ni accès à l’application."""
+
+    name = models.CharField(max_length=160)
+
+    def __str__(self):
+        return self.name
 
 
 class Device(models.Model):
@@ -67,6 +116,17 @@ class Badge(models.Model):
     state = models.CharField(max_length=12, choices=State.choices, default=State.ACTIVE)
     issued_at = models.DateTimeField(auto_now_add=True)
     replaced_by = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL)
+
+
+class BadgePairing(models.Model):
+    badge = models.ForeignKey(Badge, on_delete=models.CASCADE, related_name='mobile_pairings')
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['badge', 'expires_at'], name='pass_badge_exp_idx')]
 
 
 class BadgeUsage(models.Model):
@@ -171,7 +231,7 @@ class PresenceJournal(models.Model):
 
 
 class OutboxMessage(models.Model):
-    parent = models.ForeignKey(User, on_delete=models.CASCADE)
+    parent = models.ForeignKey(ParentContact, on_delete=models.CASCADE)
     anomaly = models.ForeignKey(Anomaly, on_delete=models.CASCADE)
     message = models.CharField(max_length=250)
     state = models.CharField(max_length=16, default='queued')

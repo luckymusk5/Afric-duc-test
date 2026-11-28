@@ -16,6 +16,7 @@ from passage.models import (
     Checkpoint,
     Device,
     DeviceAssignment,
+    ParentContact,
     RouteWindow,
     Scan,
     Student,
@@ -30,10 +31,8 @@ class Command(BaseCommand):
         call_command('migrate', interactive=False, verbosity=0)
         User = get_user_model()
         demo_accounts = [
-            ('admin@afric-educ.test', 'Responsable Démo', 'admin', 'DEMO_ADMIN_PASSWORD'),
-            ('agent@afric-educ.test', 'Agent Démo', 'agent', 'DEMO_AGENT_PASSWORD'),
-            ('parent1@afric-educ.test', 'Parent A', 'parent', 'DEMO_PARENT1_PASSWORD'),
-            ('parent2@afric-educ.test', 'Parent B', 'parent', 'DEMO_PARENT2_PASSWORD'),
+            ('admin-demo', 'Responsable Démo', 'admin', 'DEMO_ADMIN_PASSWORD'),
+            ('agent-demo', 'Agent Démo', 'agent', 'DEMO_AGENT_PASSWORD'),
         ]
         passwords = {entry[3]: os.getenv(entry[3], '') for entry in demo_accounts}
         missing_passwords = [name for name, value in passwords.items() if not value]
@@ -47,7 +46,6 @@ class Command(BaseCommand):
             user, created = User.objects.get_or_create(
                 username=username,
                 defaults={
-                    'email': username,
                     'first_name': name,
                     'role': role,
                 },
@@ -65,18 +63,21 @@ class Command(BaseCommand):
                 school='École Démo',
             )
             students.append(student)
+        family_contacts = {
+            'parent1': ParentContact.objects.get_or_create(name='Parent A')[0],
+            'parent2': ParentContact.objects.get_or_create(name='Parent B')[0],
+        }
         for student, username in zip(
             students[:4],
-            ['parent1@afric-educ.test', 'parent1@afric-educ.test',
-             'parent2@afric-educ.test', 'parent2@afric-educ.test'],
+            ['parent1', 'parent1', 'parent2', 'parent2'],
         ):
-            student.parents.add(users[username])
+            student.parents.add(family_contacts[username])
 
-        entry, _ = Checkpoint.objects.get_or_create(
-            label='Portail entrée', defaults={'kind': 'gate'},
+        entry, _ = Checkpoint.objects.update_or_create(
+            label='Portail entrée', defaults={'kind': 'gate', 'school': 'École Démo'},
         )
-        exit_point, _ = Checkpoint.objects.get_or_create(
-            label='Portail sortie', defaults={'kind': 'gate'},
+        exit_point, _ = Checkpoint.objects.update_or_create(
+            label='Portail sortie', defaults={'kind': 'gate', 'school': 'École Démo'},
         )
         day = timezone.localdate()
         for student in students:

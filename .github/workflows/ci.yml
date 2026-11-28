@@ -29,6 +29,12 @@ jobs:
         with: {python-version: '3.12'}
       - run: pip install -r backend/requirements-dev.txt
       - run: python backend/manage.py makemigrations passage --check --dry-run --noinput
+      - name: Run admin-only MFA security regressions
+        run: >-
+          python backend/manage.py test
+          passage.tests.PassageTests.test_students_and_agents_login_without_mfa
+          passage.tests.PassageTests.test_admin_mfa_verification_completes_session
+          passage.tests.PassageTests.test_jwt_requires_mfa_only_for_admins
       - name: Run priority QR and offline-sync tests
         run: pytest -q backend/passage/test_badge_security.py backend/passage/test_sync_priority.py
       - name: Run complete backend suite
