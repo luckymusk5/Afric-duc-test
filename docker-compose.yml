@@ -25,23 +25,30 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
       BADGE_SECRET_KEY: ${BADGE_SECRET_KEY:?Set BADGE_SECRET_KEY in .env}
-      DEBUG: ${DEBUG:-1}
+      DEBUG: ${DEBUG:-0}
       AI_API_KEY: ${AI_API_KEY:-}
       AI_API_URL: ${AI_API_URL:-}
       AI_MODEL: ${AI_MODEL:-gpt-4o-mini}
       AI_MONTHLY_BUDGET: ${AI_MONTHLY_BUDGET:-2}
       MAX_DAILY_MESSAGES: ${MAX_DAILY_MESSAGES:-5}
       PASSAGE_GRACE_MINUTES: ${PASSAGE_GRACE_MINUTES:-15}
-      CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-http://localhost:5173}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1,backend,192.168.138.45}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://192.168.138.45:5173,https://localhost:5174}
+      CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://192.168.138.45:5173,https://localhost:5174}
+      SECURE_COOKIES: ${SECURE_COOKIES:-1}
       STUDENT_QR_SERVICE_URL: http://qr-generator:8081
       QR_SERVICE_TOKEN: ${QR_SERVICE_TOKEN:?Set QR_SERVICE_TOKEN in .env}
       QR_DB_USER: ${QR_DB_USER:-qr_reader}
       QR_DB_PASSWORD: ${QR_DB_PASSWORD:?Set QR_DB_PASSWORD in .env}
       DEMO_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:?Set DEMO_ADMIN_PASSWORD in .env}
       DEMO_AGENT_PASSWORD: ${DEMO_AGENT_PASSWORD:?Set DEMO_AGENT_PASSWORD in .env}
-      DEMO_PARENT1_PASSWORD: ${DEMO_PARENT1_PASSWORD:?Set DEMO_PARENT1_PASSWORD in .env}
-      DEMO_PARENT2_PASSWORD: ${DEMO_PARENT2_PASSWORD:?Set DEMO_PARENT2_PASSWORD in .env}
-    ports: ["8000:8000"]
+      DEMO_STUDENT_PASSWORD: ${DEMO_STUDENT_PASSWORD:-}
+    ports: ["127.0.0.1:8000:8000"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
     depends_on:
       db:
         condition: service_healthy
@@ -89,7 +96,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
       BADGE_SECRET_KEY: ${BADGE_SECRET_KEY:?Set BADGE_SECRET_KEY in .env}
-      DEBUG: ${DEBUG:-1}
+      DEBUG: ${DEBUG:-0}
       MAX_DAILY_MESSAGES: ${MAX_DAILY_MESSAGES:-5}
       PASSAGE_GRACE_MINUTES: ${PASSAGE_GRACE_MINUTES:-15}
     depends_on:
@@ -98,11 +105,29 @@ services:
       backend:
         condition: service_started
   frontend:
-    build: ./frontend
-    ports: ["5173:5173"]
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api}
+    expose: ["5173"]
     depends_on: [backend]
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      APP_HOST: ${APP_HOST:-192.168.138.45}
+    ports:
+      - "0.0.0.0:5173:5173"
+      - "0.0.0.0:5174:5174"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [frontend, backend]
 volumes:
   postgres_data:
+  caddy_data:
+  caddy_config:
 networks:
   default: {}
   student-qr-private:
